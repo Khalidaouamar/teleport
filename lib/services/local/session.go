@@ -216,15 +216,12 @@ func (s *IdentityService) appSessionBackendExpiry(session types.WebSession) time
 	return session.GetExpiryTime()
 }
 
-// ListExpiredAppSessions lists all application sessions that are expired. The expiry service
-// calls this when its app session opt-in is enabled, so it can emit an app.session.expire
-// audit event before deletion. When the opt-in is disabled, the backend handles expiration
-// via its TTL and no event is emitted.
+// ListExpiredAppSessions lists all application sessions that are expired.
 func (s *IdentityService) ListExpiredAppSessions(ctx context.Context, limit int, pageToken string) ([]types.WebSession, string, error) {
-	now := time.Now()
+	now := s.Clock().Now()
 	allSessions := s.rangeSessions(ctx, pageToken, "", "", appsPrefix, sessionsPrefix)
 	expired := stream.FilterMap(allSessions, func(session types.WebSession) (types.WebSession, bool) {
-		return session, now.After(session.Expiry())
+		return session, now.After(session.GetExpiryTime())
 	})
 	return generic.CollectPageAndCursor(expired, limit, types.WebSession.GetName)
 }

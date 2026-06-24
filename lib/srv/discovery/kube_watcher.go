@@ -40,7 +40,7 @@ func (s *Server) startKubeWatchers() error {
 	}
 
 	var (
-		kubeResources []types.KubeCluster
+		newResources []types.KubeCluster
 		// currentResources is the existing enrolled clusters. The watcher reads
 		// the set early so the eks access manager can maintain existing access
 		// metadata.
@@ -59,7 +59,7 @@ func (s *Server) startKubeWatchers() error {
 			GetNewResources: func() map[string]types.KubeCluster {
 				mu.Lock()
 				defer mu.Unlock()
-				return utils.FromSlice(kubeResources, types.KubeCluster.GetName)
+				return utils.FromSlice(newResources, types.KubeCluster.GetName)
 			},
 			CompareResources: func(newCluster, oldCluster types.KubeCluster) int {
 				if !newCluster.IsEqual(oldCluster) {
@@ -100,7 +100,7 @@ func (s *Server) startKubeWatchers() error {
 	go func() {
 		for {
 			select {
-			case newResources := <-watcher.ResourcesC():
+			case fetchedResources := <-watcher.ResourcesC():
 				// Skip this cycle if the existing enrolled kube clusters can't be fetched for
 				// accurate reconciliation.
 				current, err := s.currentKubeClusters(s.ctx)
@@ -109,9 +109,9 @@ func (s *Server) startKubeWatchers() error {
 					continue
 				}
 
-				clusters := make([]types.KubeCluster, 0, len(newResources))
-				eksClusters := make([]*fetchers.DiscoveredEKSCluster, 0, len(newResources))
-				for _, r := range newResources {
+				clusters := make([]types.KubeCluster, 0, len(fetchedResources))
+				eksClusters := make([]*fetchers.DiscoveredEKSCluster, 0, len(fetchedResources))
+				for _, r := range fetchedResources {
 					if eksCluster, ok := r.(*fetchers.DiscoveredEKSCluster); ok {
 						eksClusters = append(eksClusters, eksCluster)
 						continue
@@ -127,14 +127,17 @@ func (s *Server) startKubeWatchers() error {
 				statuses := s.eksAccessManager.ProvisionAll(s.ctx, eksClusters)
 				for i, eksCluster := range eksClusters {
 					status := statuses[i]
-					if existing, ok := current[eksCluster.GetName()]; status == nil && ok {
-						status = existing.GetStatus()
+					if status == nil {
+						if existing, ok := current[eksCluster.GetName()]; ok {
+							status = existing.GetStatus()
+						}
 					}
+
 					eksCluster.SetStatus(status)
 					clusters = append(clusters, eksCluster.GetKubeCluster())
 				}
 				mu.Lock()
-				kubeResources = clusters
+				newResources = clusters
 				currentResources = current
 				mu.Unlock()
 

@@ -79,6 +79,7 @@ var eksDiscoveryPermissions = []string{
 }
 
 // EKSAccessManager handles access provisioning for discovered EKS clusters.
+// Discovery provisions access only when not using an integration.
 type EKSAccessManager struct {
 	clientGetter AWSClientGetter
 	logger       *slog.Logger

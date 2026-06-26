@@ -44,6 +44,7 @@ import (
 
 	"github.com/gravitational/teleport"
 	"github.com/gravitational/teleport/api/utils"
+	"github.com/gravitational/teleport/api/utils/retryutils"
 	"github.com/gravitational/teleport/lib/backend"
 	"github.com/gravitational/teleport/lib/defaults"
 	awsmetrics "github.com/gravitational/teleport/lib/observability/metrics/aws"
@@ -594,34 +595,97 @@ func (b *Backend) getAllRecords(ctx context.Context, startKey, endKey backend.Ke
 	return nil, trace.BadParameter("backend entered endless loop")
 }
 
-const (
-	// batchOperationItemsLimit is the maximum number of items that can be put or deleted in a single batch operation.
-	// From https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Limits.html:
-	// A single call to BatchWriteItem can transmit up to 16MB of data over the network,
-	// consisting of up to 25 item put or delete operations.
-	batchOperationItemsLimit = 25
-)
+func (b *Backend) batchWriteItem(ctx context.Context, requests []types.WriteRequest) error {
+	if len(requests) == 0 {
+		return nil
+	}
+
+	requestItems := map[string][]types.WriteRequest{
+		b.TableName: requests,
+	}
+
+	var retry retryutils.Retry
+	previousOutstandingItems := len(requests)
+	for {
+		resp, err := b.svc.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
+			RequestItems: requestItems,
+		})
+		if err != nil {
+			return trace.Wrap(convertError(err))
+		}
+
+		if resp == nil || len(resp.UnprocessedItems) == 0 {
+			return nil
+		}
+
+		unprocessedItems := len(resp.UnprocessedItems[b.TableName])
+		if unprocessedItems >= previousOutstandingItems {
+			return trace.LimitExceeded("failed to delete all items, dynamodb returned an increased number of unprocessed items")
+		}
+
+		requestItems = resp.UnprocessedItems
+		previousOutstandingItems = unprocessedItems
+
+		if retry == nil {
+			firstRetry := b.RetryPeriod / 10
+			retry, err = retryutils.NewRetryV2(retryutils.RetryV2Config{
+				First:  firstRetry,
+				Driver: retryutils.NewExponentialDriver(firstRetry),
+				Max:    b.RetryPeriod,
+				Jitter: retryutils.FullJitter,
+				Clock:  b.clock,
+			})
+			if err != nil {
+				return trace.Errorf("failed to setup retry for dynamodb batch write: %v", err)
+			}
+		}
+
+		retry.Inc()
+		select {
+		case <-retry.After():
+		case <-ctx.Done():
+			return trace.Wrap(ctx.Err())
+		}
+	}
+}
 
 // DeleteRange deletes range of items with keys between startKey and endKey
 func (b *Backend) DeleteRange(ctx context.Context, startKey, endKey backend.Key) error {
+	const (
+		// batchOperationItemsLimit is the maximum number of items that can be put or deleted in a single batch operation.
+		// From https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Limits.html:
+		// A single call to BatchWriteItem can transmit up to 16MB of data over the network,
+		// consisting of up to 25 item put or delete operations.
+		batchOperationItemsLimit = 25
+		maxDeletionOperations    = backend.DefaultRangeLimit / 100 / batchOperationItemsLimit
+	)
+
 	if startKey.IsZero() {
 		return trace.BadParameter("missing parameter startKey")
 	}
 	if endKey.IsZero() {
 		return trace.BadParameter("missing parameter endKey")
 	}
-	// keep fetching and deleting until no records left,
-	// keep the very large limit, just in case if someone else
-	// keeps adding records
-	for i := 0; i < backend.DefaultRangeLimit/100; i++ {
-		result, err := b.getRecords(ctx, prependPrefix(startKey), prependPrefix(endKey), batchOperationItemsLimit, nil)
+
+	// Attempt to pull all existing items and delete them in batches
+	// in accordance with the BatchWriteItem limits. There is a hard
+	// cap on the total number of items that can be deleted in a single
+	// DeleteRange call to avoid racing with additional records being added.
+	requests := make([]types.WriteRequest, 0, batchOperationItemsLimit)
+	var deletions int
+	var lastEvaluatedKey map[string]types.AttributeValue
+	for deletions < maxDeletionOperations {
+		result, err := b.getRecords(
+			ctx,
+			prependPrefix(startKey),
+			prependPrefix(endKey),
+			batchOperationItemsLimit,
+			lastEvaluatedKey,
+		)
 		if err != nil {
 			return trace.Wrap(err)
 		}
-		if len(result.records) == 0 {
-			return nil
-		}
-		requests := make([]types.WriteRequest, 0, len(result.records))
+
 		for _, record := range result.records {
 			requests = append(requests, types.WriteRequest{
 				DeleteRequest: &types.DeleteRequest{
@@ -631,18 +695,37 @@ func (b *Backend) DeleteRange(ctx context.Context, startKey, endKey backend.Key)
 					},
 				},
 			})
-		}
-		input := dynamodb.BatchWriteItemInput{
-			RequestItems: map[string][]types.WriteRequest{
-				b.TableName: requests,
-			},
+
+			if len(requests) == batchOperationItemsLimit {
+				if err := b.batchWriteItem(ctx, requests); err != nil {
+					return trace.Wrap(err)
+				}
+
+				requests = requests[:0]
+				deletions++
+				if deletions >= maxDeletionOperations {
+					break
+				}
+			}
 		}
 
-		if _, err = b.svc.BatchWriteItem(ctx, &input); err != nil {
+		if len(result.lastEvaluatedKey) == 0 {
+			break
+		}
+		lastEvaluatedKey = result.lastEvaluatedKey
+	}
+
+	if deletions >= maxDeletionOperations {
+		return trace.ConnectionProblem(nil, "not all items deleted, too many requests")
+	}
+
+	if len(requests) > 0 {
+		if err := b.batchWriteItem(ctx, requests); err != nil {
 			return trace.Wrap(err)
 		}
 	}
-	return trace.ConnectionProblem(nil, "not all items deleted, too many requests")
+
+	return nil
 }
 
 // Get returns a single item or not found error

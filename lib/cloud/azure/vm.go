@@ -453,6 +453,9 @@ type RunCommandClient interface {
 type runCommandClient struct {
 	virtualMachineRunCommandsAPI *armcompute.VirtualMachineRunCommandsClient
 	scaleSetVMRunCommandsAPI     *armcompute.VirtualMachineScaleSetVMRunCommandsClient
+	virtualMachineAPI            virtualMachinesLister
+	scaleSetVMsAPI               scaleSetVMsLister
+	logger                       *slog.Logger
 }
 
 // NewRunCommandClient creates a new Azure Run Command client by subscription
@@ -468,9 +471,24 @@ func NewRunCommandClient(subscription string, cred azcore.TokenCredential, optio
 		return nil, trace.Wrap(err)
 	}
 
+	virtualMachineAPI, err := armcompute.NewVirtualMachinesClient(subscription, cred, options)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+
+	scaleSetVMsAPI, err := armcompute.NewVirtualMachineScaleSetVMsClient(subscription, cred, options)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+
+	logger := slog.With(teleport.ComponentKey, "azure_run_command_client")
+
 	return &runCommandClient{
 		virtualMachineRunCommandsAPI: runCommandAPI,
 		scaleSetVMRunCommandsAPI:     scaleSetVMRunCommandsAPI,
+		virtualMachineAPI:            virtualMachineAPI,
+		scaleSetVMsAPI:               scaleSetVMsAPI,
+		logger:                       logger,
 	}, nil
 }
 
@@ -504,6 +522,10 @@ func (c *runCommandClient) Run(ctx context.Context, req RunCommandRequest) (*Run
 
 	var runCommandProperties *armcompute.VirtualMachineRunCommandProperties
 	var err error
+
+	if err := c.checkVMStatus(ctx, req); err != nil {
+		return nil, trace.Wrap(err)
+	}
 
 	if req.isUniformVMSS() {
 		runCommandProperties, err = c.uniformScaleSetVirtualMachineRunCommand(ctx, req, runCommand)
@@ -569,6 +591,127 @@ func (c *runCommandClient) uniformScaleSetVirtualMachineRunCommand(ctx context.C
 	}
 
 	return resp.Properties, nil
+}
+
+func (c *runCommandClient) checkVMStatus(ctx context.Context, req RunCommandRequest) error {
+	var vmStatus *vmStatus
+	var err error
+
+	logger := c.logger.With("resource_group", req.ResourceGroup, "region", req.Region, "vm_name", req.VMName)
+
+	if req.isUniformVMSS() {
+		logger = logger.With("uniform_scale_set_name", req.UniformScaleSetName, "uniform_scale_set_vm_instance_id", req.UniformScaleSetVMInstanceID)
+		vmStatus, err = c.vmssVMStatus(ctx, req)
+	} else {
+		vmStatus, err = c.regularVMStatus(ctx, req)
+	}
+	if err != nil {
+		logger.DebugContext(ctx, "failed to check if VM power status and agent state, continuing with run command", "error", err)
+		return nil
+	}
+
+	switch {
+	case vmStatus.VMIsRunning && vmStatus.AgentIsReady:
+		return nil
+
+	case !vmStatus.VMIsRunning:
+		return NewVMNotRunningError(nil)
+
+	case !vmStatus.AgentIsReady:
+		return NewVMAgentNotAvailableError(nil)
+	}
+
+	return nil
+}
+
+type vmStatus struct {
+	VMIsRunning  bool
+	AgentIsReady bool
+}
+
+func (c *runCommandClient) regularVMStatus(ctx context.Context, req RunCommandRequest) (*vmStatus, error) {
+	getVMResp, err := c.virtualMachineAPI.Get(ctx, req.ResourceGroup, req.VMName, &armcompute.VirtualMachinesClientGetOptions{
+		Expand: new(armcompute.InstanceViewTypesInstanceView),
+	})
+	if err != nil {
+		return nil, trace.Wrap(ConvertResponseError(err))
+	}
+
+	if getVMResp.Properties != nil && getVMResp.Properties.InstanceView != nil {
+		instanceView := getVMResp.Properties.InstanceView
+		return checkStatus(instanceView.VMAgent, instanceView.Statuses)
+	}
+
+	return nil, trace.BadParameter("failed to get vm agent status")
+}
+
+func (c *runCommandClient) vmssVMStatus(ctx context.Context, req RunCommandRequest) (*vmStatus, error) {
+	getVMResp, err := c.scaleSetVMsAPI.Get(ctx, req.ResourceGroup, req.UniformScaleSetName, req.UniformScaleSetVMInstanceID, &armcompute.VirtualMachineScaleSetVMsClientGetOptions{
+		Expand: new(armcompute.InstanceViewTypesInstanceView),
+	})
+	if err != nil {
+		return nil, trace.Wrap(ConvertResponseError(err))
+	}
+
+	if getVMResp.Properties != nil && getVMResp.Properties.InstanceView != nil {
+		instanceView := getVMResp.Properties.InstanceView
+		return checkStatus(instanceView.VMAgent, instanceView.Statuses)
+	}
+
+	return nil, trace.BadParameter("failed to get vm agent status")
+}
+
+func checkStatus(vmAgent *armcompute.VirtualMachineAgentInstanceView, powerStatuses []*armcompute.InstanceViewStatus) (*vmStatus, error) {
+	vmIsRunning, err := isVMRunning(powerStatuses)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+	vmAgentReady, err := isVMAgentReady(vmAgent)
+	if err != nil {
+		return nil, trace.Wrap(err)
+	}
+
+	return &vmStatus{
+		VMIsRunning:  vmIsRunning,
+		AgentIsReady: vmAgentReady,
+	}, nil
+}
+
+func isVMAgentReady(vmAgent *armcompute.VirtualMachineAgentInstanceView) (bool, error) {
+	const (
+		// Azure does not have documentation around possible status codes for the VM Agent, but in practice we have observed the following:
+		// - code:ProvisioningState/succeeded   display_status:Ready     message:GuestAgent is running and processing the extensions. OR Guest Agent is running
+		// - code:ProvisioningState/Unavailable display_status:Not Ready message:VM Agent is unresponsive.
+		provisioningStateSucceeded   = "ProvisioningState/succeeded"
+		provisioningStateUnavailable = "ProvisioningState/Unavailable"
+	)
+	if vmAgent != nil {
+		for _, status := range vmAgent.Statuses {
+			if StringVal(status.Code) == provisioningStateSucceeded {
+				return true, nil
+			}
+			if StringVal(status.Code) == provisioningStateUnavailable {
+				return false, nil
+			}
+		}
+	}
+	return false, trace.BadParameter("failed to get vm agent status")
+}
+
+func isVMRunning(statuses []*armcompute.InstanceViewStatus) (bool, error) {
+	const (
+		powerStateRunning = "PowerState/running"
+		powerStateStopped = "PowerState/stopped"
+	)
+	for _, status := range statuses {
+		if StringVal(status.Code) == powerStateRunning {
+			return true, nil
+		}
+		if StringVal(status.Code) == powerStateStopped {
+			return false, nil
+		}
+	}
+	return false, trace.BadParameter("failed to get vm running status")
 }
 
 func commandResultFromInstanceView(properties *armcompute.VirtualMachineRunCommandProperties) (*RunCommandResult, error) {

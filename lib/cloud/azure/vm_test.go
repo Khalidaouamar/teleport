@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gravitational/teleport/api/types"
+	"github.com/gravitational/teleport/lib/utils/log/logtest"
 )
 
 const (
@@ -626,6 +627,133 @@ func TestRunCommandRequestIsUniformVMSS(t *testing.T) {
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			require.Equal(t, tc.want, tc.req.isUniformVMSS())
+		})
+	}
+}
+
+func TestRunCommandClientCheckVMStatus(t *testing.T) {
+	t.Parallel()
+
+	vmAgent := func(code string) *armcompute.VirtualMachineAgentInstanceView {
+		return &armcompute.VirtualMachineAgentInstanceView{
+			Statuses: []*armcompute.InstanceViewStatus{{Code: to.Ptr(code)}},
+		}
+	}
+	powerStatus := func(code string) []*armcompute.InstanceViewStatus {
+		return []*armcompute.InstanceViewStatus{{Code: to.Ptr(code)}}
+	}
+	regularVM := func(agent *armcompute.VirtualMachineAgentInstanceView, statuses []*armcompute.InstanceViewStatus) armcompute.VirtualMachine {
+		return armcompute.VirtualMachine{
+			Properties: &armcompute.VirtualMachineProperties{
+				InstanceView: &armcompute.VirtualMachineInstanceView{
+					VMAgent:  agent,
+					Statuses: statuses,
+				},
+			},
+		}
+	}
+	scaleSetVM := func(agent *armcompute.VirtualMachineAgentInstanceView, statuses []*armcompute.InstanceViewStatus) armcompute.VirtualMachineScaleSetVM {
+		return armcompute.VirtualMachineScaleSetVM{
+			Properties: &armcompute.VirtualMachineScaleSetVMProperties{
+				InstanceView: &armcompute.VirtualMachineScaleSetVMInstanceView{
+					VMAgent:  agent,
+					Statuses: statuses,
+				},
+			},
+		}
+	}
+
+	const (
+		powerStateRunning            = "PowerState/running"
+		powerStateStopped            = "PowerState/stopped"
+		provisioningStateSucceeded   = "ProvisioningState/succeeded"
+		provisioningStateUnavailable = "ProvisioningState/Unavailable"
+	)
+
+	for _, tc := range []struct {
+		desc            string
+		req             RunCommandRequest
+		vmAPI           *ARMComputeMock
+		scaleSetVMsAPI  *ARMScaleSetVMsMock
+		requireErr      require.ErrorAssertionFunc
+		requireErrIs    error
+		requireNotErrIs error
+	}{
+		{
+			desc: "regular VM running with ready agent",
+			req:  RunCommandRequest{ResourceGroup: "rg1", VMName: "vm1"},
+			vmAPI: &ARMComputeMock{
+				GetResult: regularVM(vmAgent(provisioningStateSucceeded), powerStatus(powerStateRunning)),
+			},
+			requireErr: require.NoError,
+		},
+		{
+			desc: "regular VM stopped returns VM not running error",
+			req:  RunCommandRequest{ResourceGroup: "rg1", VMName: "vm1"},
+			vmAPI: &ARMComputeMock{
+				GetResult: regularVM(vmAgent(provisioningStateSucceeded), powerStatus(powerStateStopped)),
+			},
+			requireErr:      require.Error,
+			requireErrIs:    &VMNotRunningError{},
+			requireNotErrIs: &VMAgentNotAvailableError{},
+		},
+		{
+			desc: "regular VM running with unavailable agent returns VM agent error",
+			req:  RunCommandRequest{ResourceGroup: "rg1", VMName: "vm1"},
+			vmAPI: &ARMComputeMock{
+				GetResult: regularVM(vmAgent(provisioningStateUnavailable), powerStatus(powerStateRunning)),
+			},
+			requireErr:      require.Error,
+			requireErrIs:    &VMAgentNotAvailableError{},
+			requireNotErrIs: &VMNotRunningError{},
+		},
+		{
+			desc: "status fetch errors do not block run command",
+			req:  RunCommandRequest{ResourceGroup: "rg1", VMName: "vm1"},
+			vmAPI: &ARMComputeMock{
+				GetErr: trace.AccessDenied("missing read permission"),
+			},
+			requireErr: require.NoError,
+		},
+		{
+			desc: "missing instance view does not block run command",
+			req:  RunCommandRequest{ResourceGroup: "rg1", VMName: "vm1"},
+			vmAPI: &ARMComputeMock{
+				GetResult: armcompute.VirtualMachine{},
+			},
+			requireErr: require.NoError,
+		},
+		{
+			desc: "uniform VMSS stopped returns VM not running error",
+			req: RunCommandRequest{
+				ResourceGroup:               "rg1",
+				VMName:                      "vmss1_0",
+				UniformScaleSetName:         "vmss1",
+				UniformScaleSetVMInstanceID: "0",
+			},
+			scaleSetVMsAPI: &ARMScaleSetVMsMock{
+				GetResult: scaleSetVM(vmAgent(provisioningStateSucceeded), powerStatus(powerStateStopped)),
+			},
+			requireErr:      require.Error,
+			requireErrIs:    &VMNotRunningError{},
+			requireNotErrIs: &VMAgentNotAvailableError{},
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			client := &runCommandClient{
+				virtualMachineAPI: tc.vmAPI,
+				scaleSetVMsAPI:    tc.scaleSetVMsAPI,
+				logger:            logtest.NewLogger(),
+			}
+
+			err := client.checkVMStatus(t.Context(), tc.req)
+			tc.requireErr(t, err)
+			if tc.requireErrIs != nil {
+				require.ErrorIs(t, err, tc.requireErrIs, "got %T: %v", err, err)
+			}
+			if tc.requireNotErrIs != nil {
+				require.NotErrorIs(t, err, tc.requireNotErrIs, "got %T: %v", err, err)
+			}
 		})
 	}
 }

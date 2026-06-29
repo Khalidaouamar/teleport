@@ -21,6 +21,7 @@ package dynamo
 import (
 	"context"
 	"errors"
+	"iter"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -536,63 +537,139 @@ func (b *Backend) Update(ctx context.Context, item backend.Item) (*backend.Lease
 	return backend.NewLease(item), nil
 }
 
-// GetRange returns range of elements
-func (b *Backend) GetRange(ctx context.Context, startKey, endKey backend.Key, limit int) (*backend.GetResult, error) {
-	if startKey.IsZero() {
-		return nil, trace.BadParameter("missing parameter startKey")
-	}
-	if endKey.IsZero() {
-		return nil, trace.BadParameter("missing parameter endKey")
-	}
+func (b *Backend) queryOutputPages(ctx context.Context, limit int, input *dynamodb.QueryInput) iter.Seq2[*dynamodb.QueryOutput, error] {
 	if limit <= 0 {
 		limit = backend.DefaultRangeLimit
 	}
 
-	result, err := b.getAllRecords(ctx, startKey, endKey, limit)
-	if err != nil {
-		return nil, trace.Wrap(err)
+	return func(yield func(*dynamodb.QueryOutput, error) bool) {
+		const defaultPageSize = 1000
+		var nextToken map[string]types.AttributeValue
+
+		totalCount := 0
+		for {
+			input.Limit = aws.Int32(int32(min(limit-totalCount, defaultPageSize)))
+
+			result, err := b.svc.Query(ctx, input)
+			if err != nil {
+				yield(nil, trace.Wrap(err))
+				return
+			}
+
+			nextToken = result.LastEvaluatedKey
+			if !yield(result, nil) {
+				return
+			}
+
+			if nextToken == nil {
+				return
+			}
+
+			totalCount += len(result.Items)
+			if totalCount >= limit {
+				return
+			}
+			input.ExclusiveStartKey = nextToken
+		}
 	}
-	sort.Sort(records(result.records))
-	values := make([]backend.Item, len(result.records))
-	for i, r := range result.records {
-		values[i] = backend.Item{
-			Key:      trimPrefix(r.FullPath),
-			Value:    r.Value,
-			Revision: r.Revision,
-		}
-		if r.Expires != nil {
-			values[i].Expires = time.Unix(*r.Expires, 0).UTC()
-		}
-		if values[i].Revision == "" {
-			values[i].Revision = backend.BlankRevision
-		}
-	}
-	return &backend.GetResult{Items: values}, nil
 }
 
-func (b *Backend) getAllRecords(ctx context.Context, startKey, endKey backend.Key, limit int) (*getResult, error) {
-	var result getResult
+type itemsParams struct {
+	StartKey   backend.Key
+	EndKey     backend.Key
+	Limit      int
+	Descending bool
+}
 
-	// this code is being extra careful here not to introduce endless loop
-	// by some unfortunate series of events
-	for i := 0; i < backend.DefaultRangeLimit/100; i++ {
-		re, err := b.getRecords(ctx, prependPrefix(startKey), prependPrefix(endKey), limit, result.lastEvaluatedKey)
+func (b *Backend) items(ctx context.Context, params itemsParams) iter.Seq2[backend.Item, error] {
+	if params.StartKey.IsZero() {
+		err := trace.BadParameter("missing parameter startKey")
+		return func(yield func(backend.Item, error) bool) { yield(backend.Item{}, err) }
+	}
+	if params.EndKey.IsZero() {
+		err := trace.BadParameter("missing parameter endKey")
+		return func(yield func(backend.Item, error) bool) { yield(backend.Item{}, err) }
+	}
+
+	const (
+		query = "HashKey = :hashKey AND FullPath BETWEEN :rangeStart AND :rangeEnd"
+
+		// filter out expired items, otherwise they might show up in the query
+		// http://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html
+		filter = "attribute_not_exists(Expires) OR Expires >= :timestamp"
+	)
+
+	av := map[string]types.AttributeValue{
+		":rangeStart": &types.AttributeValueMemberS{Value: prependPrefix(params.StartKey)},
+		":rangeEnd":   &types.AttributeValueMemberS{Value: prependPrefix(params.EndKey)},
+		":timestamp":  timeToAttributeValue(b.clock.Now().UTC()),
+		":hashKey":    &types.AttributeValueMemberS{Value: hashKey},
+	}
+
+	input := dynamodb.QueryInput{
+		KeyConditionExpression:    aws.String(query),
+		TableName:                 &b.TableName,
+		ExpressionAttributeValues: av,
+		FilterExpression:          aws.String(filter),
+		ConsistentRead:            aws.Bool(true),
+		ScanIndexForward:          aws.Bool(!params.Descending),
+	}
+
+	return func(yield func(backend.Item, error) bool) {
+		count := 0
+		defer func() {
+			if count >= backend.DefaultRangeLimit {
+				b.logger.WarnContext(ctx, "Range query hit backend limit. (this is a bug!)", "start_key", params.StartKey, "limit", backend.DefaultRangeLimit)
+			}
+		}()
+
+		for page, err := range b.queryOutputPages(ctx, params.Limit, &input) {
+			if err != nil {
+				yield(backend.Item{}, convertError(err))
+				return
+			}
+
+			for _, itemAttributes := range page.Items {
+				var r record
+				if err := attributevalue.UnmarshalMap(itemAttributes, &r); err != nil {
+					yield(backend.Item{}, convertError(err))
+					return
+				}
+
+				item := backend.Item{
+					Key:      trimPrefix(r.FullPath),
+					Value:    r.Value,
+					Revision: r.Revision,
+				}
+				if r.Expires != nil {
+					item.Expires = time.Unix(*r.Expires, 0).UTC()
+				}
+				if item.Revision == "" {
+					item.Revision = backend.BlankRevision
+				}
+
+				if !yield(item, nil) {
+					return
+				}
+				count++
+				if params.Limit != backend.NoLimit && count >= params.Limit {
+					return
+				}
+			}
+		}
+	}
+}
+
+// GetRange returns range of elements
+func (b *Backend) GetRange(ctx context.Context, startKey, endKey backend.Key, limit int) (*backend.GetResult, error) {
+	var result backend.GetResult
+	for i, err := range b.items(ctx, itemsParams{StartKey: startKey, EndKey: endKey, Limit: limit}) {
 		if err != nil {
 			return nil, trace.Wrap(err)
 		}
-		result.records = append(result.records, re.records...)
-		// If the limit was exceeded or there are no more records to fetch return the current result
-		// otherwise updated lastEvaluatedKey and proceed with obtaining new records.
-		if (limit != 0 && len(result.records) >= limit) || len(re.lastEvaluatedKey) == 0 {
-			if len(result.records) == backend.DefaultRangeLimit {
-				b.logger.WarnContext(ctx, "Range query hit backend limit. (this is a bug!)", "start_key", startKey, "limit", backend.DefaultRangeLimit)
-			}
-			result.lastEvaluatedKey = nil
-			return &result, nil
-		}
-		result.lastEvaluatedKey = re.lastEvaluatedKey
+		result.Items = append(result.Items, i)
 	}
-	return nil, trace.BadParameter("backend entered endless loop")
+	return &result, nil
 }
 
 func (b *Backend) batchWriteItem(ctx context.Context, requests []types.WriteRequest) error {
@@ -660,59 +737,41 @@ func (b *Backend) DeleteRange(ctx context.Context, startKey, endKey backend.Key)
 		maxDeletionOperations    = backend.DefaultRangeLimit / 100 / batchOperationItemsLimit
 	)
 
-	if startKey.IsZero() {
-		return trace.BadParameter("missing parameter startKey")
-	}
-	if endKey.IsZero() {
-		return trace.BadParameter("missing parameter endKey")
-	}
-
 	// Attempt to pull all existing items and delete them in batches
 	// in accordance with the BatchWriteItem limits. There is a hard
 	// cap on the total number of items that can be deleted in a single
 	// DeleteRange call to avoid racing with additional records being added.
 	requests := make([]types.WriteRequest, 0, batchOperationItemsLimit)
 	var deletions int
-	var lastEvaluatedKey map[string]types.AttributeValue
-	for deletions < maxDeletionOperations {
-		result, err := b.getRecords(
-			ctx,
-			prependPrefix(startKey),
-			prependPrefix(endKey),
-			batchOperationItemsLimit,
-			lastEvaluatedKey,
-		)
+	for item, err := range b.items(ctx, itemsParams{StartKey: startKey, EndKey: endKey}) {
 		if err != nil {
 			return trace.Wrap(err)
 		}
 
-		for _, record := range result.records {
-			requests = append(requests, types.WriteRequest{
-				DeleteRequest: &types.DeleteRequest{
-					Key: map[string]types.AttributeValue{
-						hashKeyKey:  &types.AttributeValueMemberS{Value: hashKey},
-						fullPathKey: &types.AttributeValueMemberS{Value: record.FullPath},
-					},
-				},
-			})
-
-			if len(requests) == batchOperationItemsLimit {
-				if err := b.batchWriteItem(ctx, requests); err != nil {
-					return trace.Wrap(err)
-				}
-
-				requests = requests[:0]
-				deletions++
-				if deletions >= maxDeletionOperations {
-					break
-				}
-			}
-		}
-
-		if len(result.lastEvaluatedKey) == 0 {
+		if deletions >= maxDeletionOperations {
 			break
 		}
-		lastEvaluatedKey = result.lastEvaluatedKey
+
+		requests = append(requests, types.WriteRequest{
+			DeleteRequest: &types.DeleteRequest{
+				Key: map[string]types.AttributeValue{
+					hashKeyKey:  &types.AttributeValueMemberS{Value: hashKey},
+					fullPathKey: &types.AttributeValueMemberS{Value: prependPrefix(item.Key)},
+				},
+			},
+		})
+
+		if len(requests) == batchOperationItemsLimit {
+			if err := b.batchWriteItem(ctx, requests); err != nil {
+				return trace.Wrap(err)
+			}
+
+			requests = requests[:0]
+			deletions++
+			if deletions >= maxDeletionOperations {
+				break
+			}
+		}
 	}
 
 	if deletions >= maxDeletionOperations {

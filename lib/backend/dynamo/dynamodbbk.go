@@ -24,7 +24,6 @@ import (
 	"iter"
 	"log/slog"
 	"net/http"
-	"sort"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -1090,60 +1089,6 @@ func (b *Backend) createTable(ctx context.Context, tableName *string, rangeKey s
 	return trace.Wrap(err)
 }
 
-type getResult struct {
-	// lastEvaluatedKey is the primary key of the item where the operation stopped, inclusive of the
-	// previous result set. Use this value to start a new operation, excluding this
-	// value in the new request.
-	lastEvaluatedKey map[string]types.AttributeValue
-	records          []record
-}
-
-// getRecords retrieves all keys by path
-func (b *Backend) getRecords(ctx context.Context, startKey, endKey string, limit int, lastEvaluatedKey map[string]types.AttributeValue) (*getResult, error) {
-	query := "HashKey = :hashKey AND FullPath BETWEEN :fullPath AND :rangeEnd"
-	attrV := map[string]interface{}{
-		":fullPath":  startKey,
-		":hashKey":   hashKey,
-		":timestamp": b.clock.Now().UTC().Unix(),
-		":rangeEnd":  endKey,
-	}
-
-	// filter out expired items, otherwise they might show up in the query
-	// http://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html
-	filter := "attribute_not_exists(Expires) OR Expires >= :timestamp"
-	av, err := attributevalue.MarshalMap(attrV)
-	if err != nil {
-		return nil, convertError(err)
-	}
-	input := dynamodb.QueryInput{
-		KeyConditionExpression:    aws.String(query),
-		TableName:                 &b.TableName,
-		ExpressionAttributeValues: av,
-		FilterExpression:          aws.String(filter),
-		ConsistentRead:            aws.Bool(true),
-		ExclusiveStartKey:         lastEvaluatedKey,
-	}
-	if limit > 0 {
-		input.Limit = aws.Int32(int32(limit))
-	}
-	out, err := b.svc.Query(ctx, &input)
-	if err != nil {
-		return nil, trace.Wrap(err)
-	}
-	var result getResult
-	for _, item := range out.Items {
-		var r record
-		if err := attributevalue.UnmarshalMap(item, &r); err != nil {
-			return nil, trace.Wrap(err)
-		}
-		result.records = append(result.records, r)
-	}
-	sort.Sort(records(result.records))
-	result.records = removeDuplicates(result.records)
-	result.lastEvaluatedKey = out.LastEvaluatedKey
-	return &result, nil
-}
-
 // isExpired returns 'true' if the given object (record) has a TTL and
 // it's due.
 func (r *record) isExpired(now time.Time) bool {
@@ -1152,23 +1097,6 @@ func (r *record) isExpired(now time.Time) bool {
 	}
 	expiryDateUTC := time.Unix(*r.Expires, 0).UTC()
 	return now.UTC().After(expiryDateUTC)
-}
-
-func removeDuplicates(elements []record) []record {
-	// Use map to record duplicates as we find them.
-	encountered := map[string]bool{}
-	var result []record
-
-	for v := range elements {
-		if !encountered[elements[v].FullPath] {
-			// Record this element as an encountered element.
-			encountered[elements[v].FullPath] = true
-			// Append to result slice.
-			result = append(result, elements[v])
-		}
-	}
-	// Return the new slice.
-	return result
 }
 
 const (
@@ -1362,23 +1290,6 @@ func convertError(err error) error {
 	}
 
 	return err
-}
-
-type records []record
-
-// Len is part of sort.Interface.
-func (r records) Len() int {
-	return len(r)
-}
-
-// Swap is part of sort.Interface.
-func (r records) Swap(i, j int) {
-	r[i], r[j] = r[j], r[i]
-}
-
-// Less is part of sort.Interface.
-func (r records) Less(i, j int) bool {
-	return r[i].FullPath < r[j].FullPath
 }
 
 func fullPathToAttributeValueMap(fullPath string) map[string]types.AttributeValue {

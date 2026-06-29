@@ -2125,7 +2125,7 @@ impl Cancel for efs::DeviceCreateRequest {
             device_io_reply: DeviceIoResponse {
                 device_id: self.device_io_request.device_id,
                 completion_id: self.device_io_request.completion_id,
-                io_status: NtStatus::UNSUCCESSFUL,
+                io_status: NtStatus::from(0xC0000120),
             },
             file_id: 0,
             information: efs::Information::empty(),
@@ -2152,7 +2152,7 @@ impl Cancel for efs::DeviceReadRequest {
         efs::DeviceReadResponse {
             device_io_reply: efs::DeviceIoResponse::new(
                 self.device_io_request.clone(),
-                NtStatus::UNSUCCESSFUL,
+                NtStatus::SUCCESS,
             ),
             read_data: vec![],
         }
@@ -2165,7 +2165,7 @@ impl Cancel for efs::DeviceWriteRequest {
         efs::DeviceWriteResponse {
             device_io_reply: efs::DeviceIoResponse::new(
                 self.device_io_request.clone(),
-                NtStatus::UNSUCCESSFUL,
+                NtStatus::SUCCESS,
             ),
             length: 0,
         }
@@ -2186,7 +2186,7 @@ impl Cancel for efs::DeviceCloseRequest {
         efs::DeviceCloseResponse {
             device_io_response: efs::DeviceIoResponse::new(
                 self.device_io_request.clone(),
-                NtStatus::UNSUCCESSFUL,
+                NtStatus::SUCCESS,
             ),
         }
         .into()

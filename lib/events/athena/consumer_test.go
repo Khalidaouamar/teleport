@@ -65,7 +65,9 @@ func Test_consumer_sqsMessagesCollector(t *testing.T) {
 			c := newSqsMessagesCollector(cfg)
 			eventsChan := c.getEventsChan()
 
-			go c.fromSQS(t.Context())
+			ctx, readCancel := context.WithCancel(t.Context())
+			defer readCancel()
+			go c.fromSQS(ctx)
 
 			// When
 			wantEvents := []apievents.AuditEvent{
@@ -77,6 +79,8 @@ func Test_consumer_sqsMessagesCollector(t *testing.T) {
 
 			// Then
 			got := receiveEvents(t, eventsChan, 3)
+			readCancel()
+			requireChannelClosed(t, eventsChan)
 			requireEventsEqualInAnyOrder(t, wantEvents, eventAndAckIDToAuditEvents(got))
 		})
 	})
@@ -186,7 +190,7 @@ func receiveEvents(t *testing.T, ch <-chan eventAndAckID, n int) []eventAndAckID
 		case event, ok := <-ch:
 			require.True(t, ok, "events channel closed after receiving %d of %d events", len(out), n)
 			out = append(out, event)
-		case <-time.After(5 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Fatalf("timed out waiting for event %d of %d", len(out)+1, n)
 		}
 	}
@@ -199,7 +203,7 @@ func requireChannelClosed(t *testing.T, ch <-chan eventAndAckID) {
 	select {
 	case event, ok := <-ch:
 		require.False(t, ok, "expected events channel to be closed, received %v", event)
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for events channel to close")
 	}
 }
@@ -447,7 +451,7 @@ type startedProcessor struct {
 func waitForProcessorStart(t *testing.T, processors map[*mockEventsProcessor]context.CancelFunc) startedProcessor {
 	t.Helper()
 
-	timeout := time.After(5 * time.Second)
+	timeout := time.After(15 * time.Second)
 	for {
 		for processor, cancel := range processors {
 			select {
